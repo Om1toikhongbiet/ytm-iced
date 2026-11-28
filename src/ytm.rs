@@ -3,7 +3,8 @@ use std::time::Duration;
 
 use iced::Color;
 use rustypipe::client::{ClientType, RustyPipe};
-use rustypipe::model::TrackItem;
+use rustypipe::model::{Thumbnail, TrackItem, UrlTarget, VideoItem};
+use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 #[derive(Debug, Clone)]
@@ -14,6 +15,14 @@ pub struct TrackSummary {
     pub album: String,
     pub duration_secs: u32,
     pub cover_url: Option<String>,
+}
+
+fn pick_thumbnail_url(thumbs: &[Thumbnail]) -> Option<String> {
+    thumbs
+        .iter()
+        .max_by_key(|t| if t.width <= 544 { t.width } else { 100 })
+        .or_else(|| thumbs.first())
+        .map(|t| t.url.clone())
 }
 
 impl TrackSummary {
@@ -32,12 +41,6 @@ impl TrackSummary {
             .as_ref()
             .map(|a| a.name.clone())
             .unwrap_or_default();
-        let cover_url = item
-            .cover
-            .iter()
-            .max_by_key(|t| if t.width <= 544 { t.width } else { 100 })
-            .or_else(|| item.cover.first())
-            .map(|t| t.url.clone());
 
         Self {
             id: item.id.clone(),
@@ -45,9 +48,42 @@ impl TrackSummary {
             artists,
             album,
             duration_secs: item.duration.unwrap_or(0),
-            cover_url,
+            cover_url: pick_thumbnail_url(&item.cover),
         }
     }
+
+    pub fn from_video_item(item: &VideoItem) -> Self {
+        let artists = item
+            .channel
+            .as_ref()
+            .map(|c| c.name.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "YouTube".to_string());
+
+        Self {
+            id: item.id.clone(),
+            title: item.name.clone(),
+            artists,
+            album: String::new(),
+            duration_secs: item.duration.unwrap_or(0),
+            cover_url: pick_thumbnail_url(&item.thumbnail),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedPlaylist {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub track_count: usize,
+    pub cover_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedPlaylist {
+    pub meta: SavedPlaylist,
+    pub tracks: Vec<TrackSummary>,
 }
 
 #[derive(Debug, Clone)]
@@ -129,6 +165,127 @@ impl YtmClient {
             .collect())
     }
 
+    pub async fn load_playlist(&self, input: String) -> Result<LoadedPlaylist, String> {
+        let trimmed = input.trim().to_string();
+        if trimmed.is_empty() {
+            return Err("Please enter a YouTube Music playlist URL or ID".to_string());
+        }
+
+        let id = match parse_playlist_input(&trimmed) {
+            Some(id) => id,
+            None if trimmed.starts_with("http") => {
+                let target = self
+                    .rp
+                    .query()
+                    .resolve_url(&trimmed, false)
+                    .await
+                    .map_err(|e| format!("Invalid playlist URL: {e}"))?;
+                match target {
+                    UrlTarget::Playlist { id } | UrlTarget::Album { id } => id,
+                    _ => {
+                        return Err(
+                            "URL does not point to a YouTube / YouTube Music playlist or album"
+                                .to_string(),
+                        )
+                    }
+                }
+            }
+            None => {
+                return Err(
+                    "Invalid playlist link or ID (expected ?list=... or PL.../OLAK5uy_.../MPREb_...)"
+                        .to_string(),
+                )
+            }
+        };
+
+        let query = self.rp.query();
+
+        if id.starts_with("MPREb_") {
+            let album = query
+                .music_album(&id)
+                .await
+                .map_err(|e| format!("Failed to load album: {e}"))?;
+            let tracks: Vec<TrackSummary> = album
+                .tracks
+                .iter()
+                .map(TrackSummary::from_track_item)
+                .collect();
+            if tracks.is_empty() {
+                return Err("Album returned 0 tracks".to_string());
+            }
+            let cover_url = pick_thumbnail_url(&album.cover)
+                .or_else(|| tracks.first().and_then(|t| t.cover_url.clone()));
+            let meta = SavedPlaylist {
+                id: album.id.clone(),
+                name: album.name,
+                url: format!("https://music.youtube.com/browse/{}", album.id),
+                track_count: tracks.len(),
+                cover_url,
+            };
+            return Ok(LoadedPlaylist { meta, tracks });
+        }
+
+        let mut ytm_err = None;
+        match query.music_playlist(&id).await {
+            Ok(mut pl) => {
+                let _ = pl.tracks.extend_limit(&query, 200).await;
+                let tracks: Vec<TrackSummary> = pl
+                    .tracks
+                    .items
+                    .iter()
+                    .map(TrackSummary::from_track_item)
+                    .collect();
+                if !tracks.is_empty() {
+                    let cover_url = pick_thumbnail_url(&pl.thumbnail)
+                        .or_else(|| tracks.first().and_then(|t| t.cover_url.clone()));
+                    let meta = SavedPlaylist {
+                        id: id.clone(),
+                        name: pl.name,
+                        url: format!("https://music.youtube.com/playlist?list={id}"),
+                        track_count: tracks.len(),
+                        cover_url,
+                    };
+                    return Ok(LoadedPlaylist { meta, tracks });
+                }
+            }
+            Err(e) => {
+                ytm_err = Some(e.to_string());
+            }
+        }
+
+        // Fallback to standard YouTube playlist endpoint (handles general PL... playlists).
+        match query.playlist(&id).await {
+            Ok(mut yt_pl) => {
+                let _ = yt_pl.videos.extend_limit(&query, 200).await;
+                let tracks: Vec<TrackSummary> = yt_pl
+                    .videos
+                    .items
+                    .iter()
+                    .map(TrackSummary::from_video_item)
+                    .collect();
+                if tracks.is_empty() {
+                    return Err("Playlist has no playable tracks (or is private)".to_string());
+                }
+                let cover_url = pick_thumbnail_url(&yt_pl.thumbnail)
+                    .or_else(|| tracks.first().and_then(|t| t.cover_url.clone()));
+                let meta = SavedPlaylist {
+                    id: id.clone(),
+                    name: yt_pl.name,
+                    url: format!("https://music.youtube.com/playlist?list={id}"),
+                    track_count: tracks.len(),
+                    cover_url,
+                };
+                Ok(LoadedPlaylist { meta, tracks })
+            }
+            Err(e) => {
+                let detail = ytm_err.unwrap_or_else(|| e.to_string());
+                Err(format!(
+                    "Failed to load playlist (note: Private playlists must be Unlisted/Public): {detail}"
+                ))
+            }
+        }
+    }
+
     pub async fn fetch_extras(&self, video_id: String) -> Result<TrackExtras, String> {
         let query = self.rp.query();
         let details = query
@@ -206,7 +363,6 @@ impl YtmClient {
             return false;
         }
 
-        // Reject truncated/corrupt Art Track streams (e.g. ~63 KiB broken itag=18).
         let total_size = parse_total_size_from_headers(resp.headers());
         if let Some(total) = total_size {
             if total < 150_000 {
@@ -302,7 +458,6 @@ impl YtmClient {
             }
         }
 
-        // Pure-Rust fallback via RustyPipe.
         let player = self
             .rp
             .query()
@@ -470,6 +625,78 @@ impl YtmClient {
     }
 }
 
+pub fn parse_playlist_input(input: &str) -> Option<String> {
+    let s = input.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    if let Some(idx) = s.find("list=") {
+        let rest = &s[idx + 5..];
+        let id: String = rest
+            .chars()
+            .take_while(|&c| c != '&' && c != '#' && !c.is_whitespace())
+            .collect();
+        if !id.is_empty() {
+            return Some(id.strip_prefix("VL").unwrap_or(&id).to_string());
+        }
+    }
+
+    if let Some(idx) = s.find("/browse/") {
+        let rest = &s[idx + 8..];
+        let id: String = rest
+            .chars()
+            .take_while(|&c| c != '?' && c != '#' && c != '/' && !c.is_whitespace())
+            .collect();
+        if id.starts_with("MPREb_") {
+            return Some(id);
+        }
+    }
+
+    if !s.contains(char::is_whitespace) && s.len() >= 10 {
+        let cleaned = s.strip_prefix("VL").unwrap_or(s);
+        if cleaned.starts_with("PL")
+            || cleaned.starts_with("OLAK5uy_")
+            || cleaned.starts_with("RDCLAK5uy_")
+            || cleaned.starts_with("MPREb_")
+            || cleaned.starts_with("UU")
+            || cleaned.starts_with("LL")
+        {
+            return Some(cleaned.to_string());
+        }
+    }
+
+    None
+}
+
+pub fn looks_like_playlist_input(input: &str) -> bool {
+    parse_playlist_input(input).is_some()
+}
+
+fn saved_playlists_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".config"))
+        .join("ytm-iced")
+        .join("playlists.json")
+}
+
+pub fn load_saved_playlists() -> Vec<SavedPlaylist> {
+    let path = saved_playlists_path();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+pub fn save_playlists(list: &[SavedPlaylist]) -> Result<(), String> {
+    let path = saved_playlists_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Config dir error: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(list).map_err(|e| format!("JSON error: {e}"))?;
+    std::fs::write(&path, json).map_err(|e| format!("Save error: {e}"))
+}
+
 fn parse_total_size_from_headers(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     if let Some(cr) = headers
         .get(reqwest::header::CONTENT_RANGE)
@@ -572,6 +799,31 @@ mod tests {
         assert_eq!(sanitize_filename("Artist / Song: Test?"), "Artist _ Song_ Test_");
     }
 
+    #[test]
+    fn test_parse_playlist_input() {
+        assert_eq!(
+            parse_playlist_input(
+                "https://music.youtube.com/playlist?list=PL5dDx681T4bR7ZF1IuWzOv1omlRbE7PiJ&si=abc"
+            ),
+            Some("PL5dDx681T4bR7ZF1IuWzOv1omlRbE7PiJ".to_string())
+        );
+        assert_eq!(
+            parse_playlist_input(
+                "https://www.youtube.com/watch?v=1N8hOpMqvYs&list=OLAK5uy_k0yFrZlFRgCf3rLPza-lkRmCrtLPbK9pE"
+            ),
+            Some("OLAK5uy_k0yFrZlFRgCf3rLPza-lkRmCrtLPbK9pE".to_string())
+        );
+        assert_eq!(
+            parse_playlist_input("https://music.youtube.com/browse/MPREb_O2gXCdCVGsZ"),
+            Some("MPREb_O2gXCdCVGsZ".to_string())
+        );
+        assert_eq!(
+            parse_playlist_input("VLPL5dDx681T4bR7ZF1IuWzOv1omlRbE7PiJ"),
+            Some("PL5dDx681T4bR7ZF1IuWzOv1omlRbE7PiJ".to_string())
+        );
+        assert_eq!(parse_playlist_input("lofi hip hop"), None);
+    }
+
     async fn verify_video_playback(client: &YtmClient, video_id: &str) {
         let stream = client
             .resolve_stream(video_id.to_string(), false)
@@ -629,7 +881,33 @@ mod tests {
     #[tokio::test]
     async fn test_art_track_playback() {
         let client = YtmClient::new();
-        // "Honeymoon Un Deux Trois - Piano Version" (YouTube Music Art Track)
         verify_video_playback(&client, "G0G-AJ7jrPE").await;
+    }
+
+    #[tokio::test]
+    async fn test_load_music_playlist() {
+        let client = YtmClient::new();
+        let found = client
+            .rp
+            .query()
+            .music_search_playlists("lofi", false)
+            .await
+            .expect("music_search_playlists failed");
+        let first = found
+            .items
+            .items
+            .first()
+            .expect("no playlists found for 'lofi'");
+        let loaded = client
+            .load_playlist(first.id.clone())
+            .await
+            .expect("load_playlist failed");
+        println!(
+            "Loaded playlist '{}' ({}): {} tracks",
+            loaded.meta.name,
+            loaded.meta.id,
+            loaded.tracks.len()
+        );
+        assert!(!loaded.tracks.is_empty(), "playlist returned 0 tracks");
     }
 }

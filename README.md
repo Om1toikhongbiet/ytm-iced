@@ -7,6 +7,7 @@ Designed as a lightweight alternative to Electron-based YouTube Music wrappers o
 ## Features (MVP — Step 1)
 
 - **Pure-Rust YouTube Music API (`rustypipe` + `rustls`):** Home/new music discovery, track search, lyrics, and related/up-next recommendations without needing Chromium or `openssl-sys`/`pkg-config`.
+- **Link & Save Playlists (`Playlists` tab):** Paste any public/unlisted YouTube or YouTube Music playlist/album URL or ID (`PL...`, `OLAK5uy_...`, `MPREb_...`), saved persistently to `~/.config/ytm-iced/playlists.json` with `Play All`, `Shuffle`, and `+Queue All`.
 - **Dynamic Album Color Theme (`Color Theme: ON/OFF`):** Extracts a vibrant accent color from the currently playing track's cover art and updates the `iced` theme palette dynamically.
 - **Audio-Only & Video Toggle (`Audio Only` / `Video: ON`):** Defaults to lightweight audio-only playback; toggle Video mode when you want to watch the MV.
 - **Playback Backends:**

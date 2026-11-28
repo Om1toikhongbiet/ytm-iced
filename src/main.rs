@@ -3,7 +3,7 @@ mod ytm;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iced::theme::Palette;
 use iced::widget::{
@@ -13,7 +13,9 @@ use iced::{Alignment, Color, ContentFit, Element, Length, Subscription, Task, Th
 
 use player::{BackendKind, PlayerEngine, TickEvent};
 use ytm::{
-    ResolvedStream, TrackExtras, TrackSummary, YtmClient, extract_accent_color, format_duration,
+    LoadedPlaylist, ResolvedStream, SavedPlaylist, TrackExtras, TrackSummary, YtmClient,
+    extract_accent_color, format_duration, load_saved_playlists, looks_like_playlist_input,
+    save_playlists,
 };
 
 pub fn main() -> iced::Result {
@@ -21,13 +23,14 @@ pub fn main() -> iced::Result {
         .title("YTM Iced")
         .theme(YtmApp::theme)
         .subscription(YtmApp::subscription)
-        .window_size((1080.0, 700.0))
+        .window_size((1120.0, 720.0))
         .run()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewTab {
     Explore,
+    Playlists,
     Queue,
 }
 
@@ -39,6 +42,21 @@ enum Message {
     HomeLoaded(Result<Vec<TrackSummary>, String>),
     SearchLoaded(Result<Vec<TrackSummary>, String>),
     SelectTab(ViewTab),
+    PlaylistInputChanged(String),
+    LinkPlaylistSubmitted,
+    OpenSavedPlaylist(String),
+    PlaySavedPlaylist(String),
+    RemoveSavedPlaylist(String),
+    PlaylistLoaded {
+        auto_play: bool,
+        shuffle: bool,
+        result: Result<LoadedPlaylist, String>,
+    },
+    CloseActivePlaylist,
+    PlayAllPlaylist {
+        shuffle: bool,
+    },
+    QueueAllPlaylist,
     PlayTrack(TrackSummary),
     StreamResolved {
         request_id: u64,
@@ -73,8 +91,11 @@ struct YtmApp {
     client: YtmClient,
     player: PlayerEngine,
     search_input: String,
+    playlist_input: String,
     active_tab: ViewTab,
     tracks: Vec<TrackSummary>,
+    saved_playlists: Vec<SavedPlaylist>,
+    active_playlist: Option<LoadedPlaylist>,
     queue: Vec<TrackSummary>,
     history: Vec<TrackSummary>,
     now_playing: Option<TrackSummary>,
@@ -96,6 +117,7 @@ impl YtmApp {
     fn boot() -> (Self, Task<Message>) {
         let client = YtmClient::new();
         let player = PlayerEngine::new();
+        let saved_playlists = load_saved_playlists();
         let backend_note = match player.backend {
             BackendKind::Mpv => "Ready (engine: mpv)".to_string(),
             BackendKind::Ffplay => {
@@ -104,12 +126,15 @@ impl YtmApp {
             BackendKind::None => "Warning: install mpv or ffmpeg to play audio".to_string(),
         };
 
-        let app = Self {
+        let mut app = Self {
             client: client.clone(),
             player,
             search_input: String::new(),
+            playlist_input: String::new(),
             active_tab: ViewTab::Explore,
             tracks: Vec::new(),
+            saved_playlists,
+            active_playlist: None,
             queue: Vec::new(),
             history: Vec::new(),
             now_playing: None,
@@ -127,8 +152,17 @@ impl YtmApp {
             stream_source: None,
         };
 
-        let task = Task::perform(async move { client.load_home().await }, Message::HomeLoaded);
-        (app, task)
+        let mut tasks = vec![Task::perform(
+            async move { client.load_home().await },
+            Message::HomeLoaded,
+        )];
+        let urls: Vec<String> = app
+            .saved_playlists
+            .iter()
+            .filter_map(|p| p.cover_url.clone())
+            .collect();
+        tasks.extend(app.queue_cover_urls(&urls, false));
+        (app, Task::batch(tasks))
     }
 
     fn theme(&self) -> Theme {
@@ -165,6 +199,11 @@ impl YtmApp {
                 Task::none()
             }
             Message::SearchSubmitted => {
+                if looks_like_playlist_input(&self.search_input) {
+                    let input = self.search_input.clone();
+                    self.playlist_input = input.clone();
+                    return self.load_playlist_task(input, false, false);
+                }
                 self.is_loading = true;
                 self.active_tab = ViewTab::Explore;
                 self.status_msg = format!("Searching \"{}\"...", self.search_input);
@@ -199,6 +238,94 @@ impl YtmApp {
             }
             Message::SelectTab(tab) => {
                 self.active_tab = tab;
+                Task::none()
+            }
+            Message::PlaylistInputChanged(val) => {
+                self.playlist_input = val;
+                Task::none()
+            }
+            Message::LinkPlaylistSubmitted => {
+                let input = self.playlist_input.clone();
+                self.load_playlist_task(input, false, false)
+            }
+            Message::OpenSavedPlaylist(id) => self.load_playlist_task(id, false, false),
+            Message::PlaySavedPlaylist(id) => self.load_playlist_task(id, true, false),
+            Message::RemoveSavedPlaylist(id) => {
+                self.saved_playlists.retain(|p| p.id != id);
+                if self
+                    .active_playlist
+                    .as_ref()
+                    .map(|p| p.meta.id == id)
+                    .unwrap_or(false)
+                {
+                    self.active_playlist = None;
+                }
+                match save_playlists(&self.saved_playlists) {
+                    Ok(()) => self.status_msg = "Removed playlist".to_string(),
+                    Err(e) => self.status_msg = e,
+                }
+                Task::none()
+            }
+            Message::PlaylistLoaded {
+                auto_play,
+                shuffle,
+                result,
+            } => {
+                self.is_loading = false;
+                match result {
+                    Ok(loaded) => {
+                        self.saved_playlists.retain(|p| p.id != loaded.meta.id);
+                        self.saved_playlists.insert(0, loaded.meta.clone());
+                        if let Err(e) = save_playlists(&self.saved_playlists) {
+                            self.status_msg = e;
+                        } else {
+                            self.status_msg = format!(
+                                "Loaded playlist \"{}\" ({} tracks)",
+                                loaded.meta.name,
+                                loaded.tracks.len()
+                            );
+                        }
+
+                        let mut cover_tasks = self.queue_cover_fetches(&loaded.tracks, false);
+                        if let Some(cu) = loaded.meta.cover_url.clone() {
+                            cover_tasks.extend(self.queue_cover_urls(&[cu], false));
+                        }
+
+                        let tracks_to_play = if auto_play {
+                            Some(loaded.tracks.clone())
+                        } else {
+                            None
+                        };
+                        self.active_playlist = Some(loaded);
+
+                        if let Some(tracks) = tracks_to_play {
+                            let play_task = self.play_track_list(tracks, shuffle);
+                            cover_tasks.push(play_task);
+                        }
+                        Task::batch(cover_tasks)
+                    }
+                    Err(e) => {
+                        self.status_msg = format!("Playlist error: {e}");
+                        Task::none()
+                    }
+                }
+            }
+            Message::CloseActivePlaylist => {
+                self.active_playlist = None;
+                Task::none()
+            }
+            Message::PlayAllPlaylist { shuffle } => {
+                if let Some(pl) = &self.active_playlist {
+                    return self.play_track_list(pl.tracks.clone(), shuffle);
+                }
+                Task::none()
+            }
+            Message::QueueAllPlaylist => {
+                if let Some(pl) = &self.active_playlist {
+                    let count = pl.tracks.len();
+                    self.queue.extend(pl.tracks.iter().cloned());
+                    self.status_msg = format!("Added {count} tracks to queue");
+                }
                 Task::none()
             }
             Message::PlayTrack(track) => self.start_playing(track, true),
@@ -348,6 +475,39 @@ impl YtmApp {
         }
     }
 
+    fn load_playlist_task(
+        &mut self,
+        input: String,
+        auto_play: bool,
+        shuffle: bool,
+    ) -> Task<Message> {
+        self.is_loading = true;
+        self.active_tab = ViewTab::Playlists;
+        self.status_msg = "Loading playlist...".to_string();
+        let client = self.client.clone();
+        Task::perform(
+            async move { client.load_playlist(input).await },
+            move |result| Message::PlaylistLoaded {
+                auto_play,
+                shuffle,
+                result,
+            },
+        )
+    }
+
+    fn play_track_list(&mut self, mut tracks: Vec<TrackSummary>, shuffle: bool) -> Task<Message> {
+        if tracks.is_empty() {
+            self.status_msg = "Playlist is empty.".to_string();
+            return Task::none();
+        }
+        if shuffle && tracks.len() > 1 {
+            shuffle_tracks(&mut tracks);
+        }
+        let first = tracks.remove(0);
+        self.queue = tracks;
+        self.start_playing(first, true)
+    }
+
     fn advance_track(&mut self, allow_related: bool) -> Task<Message> {
         if !self.queue.is_empty() {
             let next = self.queue.remove(0);
@@ -435,23 +595,30 @@ impl YtmApp {
         list: &[TrackSummary],
         is_now_playing: bool,
     ) -> Vec<Task<Message>> {
+        let urls: Vec<String> = list
+            .iter()
+            .take(25)
+            .filter_map(|t| t.cover_url.clone())
+            .collect();
+        self.queue_cover_urls(&urls, is_now_playing)
+    }
+
+    fn queue_cover_urls(&mut self, urls: &[String], is_now_playing: bool) -> Vec<Task<Message>> {
         let mut tasks = Vec::new();
-        for t in list.iter().take(25) {
-            if let Some(url) = &t.cover_url {
-                if !self.cover_cache.contains_key(url) && !self.loading_covers.contains(url) {
-                    let u = url.clone();
-                    let u_msg = url.clone();
-                    let client = self.client.clone();
-                    self.loading_covers.insert(u.clone());
-                    tasks.push(Task::perform(
-                        async move { client.fetch_image_bytes(u).await },
-                        move |result| Message::CoverLoaded {
-                            url: u_msg,
-                            is_now_playing,
-                            result,
-                        },
-                    ));
-                }
+        for url in urls {
+            if !self.cover_cache.contains_key(url) && !self.loading_covers.contains(url) {
+                let u = url.clone();
+                let u_msg = url.clone();
+                let client = self.client.clone();
+                self.loading_covers.insert(u.clone());
+                tasks.push(Task::perform(
+                    async move { client.fetch_image_bytes(u).await },
+                    move |result| Message::CoverLoaded {
+                        url: u_msg,
+                        is_now_playing,
+                        result,
+                    },
+                ));
             }
         }
         tasks
@@ -459,7 +626,11 @@ impl YtmApp {
 
     fn view(&self) -> Element<'_, Message> {
         let top_bar = self.view_top_bar();
-        let main_area = row![self.view_track_list(), self.view_side_panel()]
+        let main_left = match self.active_tab {
+            ViewTab::Playlists => self.view_playlists(),
+            ViewTab::Explore | ViewTab::Queue => self.view_track_list(),
+        };
+        let main_area = row![main_left, self.view_side_panel()]
             .spacing(12)
             .height(Length::Fill);
 
@@ -476,11 +647,14 @@ impl YtmApp {
     }
 
     fn view_top_bar(&self) -> Element<'_, Message> {
-        let search_box = text_input("Search songs, artists on YouTube Music...", &self.search_input)
-            .on_input(Message::SearchChanged)
-            .on_submit(Message::SearchSubmitted)
-            .padding(9)
-            .width(Length::FillPortion(3));
+        let search_box = text_input(
+            "Search songs or paste playlist URL...",
+            &self.search_input,
+        )
+        .on_input(Message::SearchChanged)
+        .on_submit(Message::SearchSubmitted)
+        .padding(9)
+        .width(Length::FillPortion(3));
 
         let search_btn = button(text("Search"))
             .padding([8, 12])
@@ -491,8 +665,20 @@ impl YtmApp {
         } else {
             "Explore"
         }))
-        .padding([8, 12])
+        .padding([8, 10])
         .on_press(Message::LoadHome);
+
+        let playlists_btn = button(text(format!(
+            "{}Playlists ({})",
+            if self.active_tab == ViewTab::Playlists {
+                "• "
+            } else {
+                ""
+            },
+            self.saved_playlists.len()
+        )))
+        .padding([8, 10])
+        .on_press(Message::SelectTab(ViewTab::Playlists));
 
         let queue_btn = button(text(format!(
             "{}Queue ({})",
@@ -503,7 +689,7 @@ impl YtmApp {
             },
             self.queue.len()
         )))
-        .padding([8, 12])
+        .padding([8, 10])
         .on_press(Message::SelectTab(ViewTab::Queue));
 
         let video_btn = button(text(if self.video_mode {
@@ -535,20 +721,110 @@ impl YtmApp {
             search_box,
             search_btn,
             home_btn,
+            playlists_btn,
             queue_btn,
             video_btn,
             autoplay_btn,
             theme_btn,
         ]
-        .spacing(8)
+        .spacing(6)
         .align_y(Alignment::Center)
+        .into()
+    }
+
+    fn view_track_card(&self, track: &TrackSummary) -> Element<'_, Message> {
+        let is_current = self.now_playing.as_ref().map(|t| &t.id) == Some(&track.id);
+        let cover_widget: Element<'_, Message> = track
+            .cover_url
+            .as_ref()
+            .and_then(|u| self.cover_cache.get(u))
+            .map(|(h, _)| {
+                image(h.clone())
+                    .width(46)
+                    .height(46)
+                    .content_fit(ContentFit::Cover)
+                    .into()
+            })
+            .unwrap_or_else(|| {
+                container(text("♪").size(20))
+                    .width(46)
+                    .height(46)
+                    .center_x(46)
+                    .center_y(46)
+                    .into()
+            });
+
+        let subtitle = if track.album.is_empty() {
+            track.artists.clone()
+        } else {
+            format!("{} • {}", track.artists, track.album)
+        };
+
+        let dur = if track.duration_secs > 0 {
+            format_duration(track.duration_secs)
+        } else {
+            "--:--".to_string()
+        };
+
+        container(
+            row![
+                cover_widget,
+                column![
+                    text(if is_current {
+                        format!("> {}", track.title)
+                    } else {
+                        track.title.clone()
+                    })
+                    .size(15),
+                    text(subtitle).size(12),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                text(dur).size(12),
+                button(text("Play"))
+                    .padding([6, 10])
+                    .on_press(Message::PlayTrack(track.clone())),
+                button(text("+Q"))
+                    .padding([6, 9])
+                    .on_press(Message::AddToQueue(track.clone())),
+                button(text("DL"))
+                    .padding([6, 9])
+                    .on_press(Message::DownloadTrack(track.clone())),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .padding(8)
+        .style(move |theme: &Theme| {
+            let pal = theme.extended_palette();
+            container::Style {
+                background: Some(
+                    if is_current {
+                        pal.primary.weak.color
+                    } else {
+                        color!(0x191c22)
+                    }
+                    .into(),
+                ),
+                border: iced::Border {
+                    radius: 8.0.into(),
+                    width: 1.0,
+                    color: if is_current {
+                        pal.primary.base.color
+                    } else {
+                        color!(0x252932)
+                    },
+                },
+                ..Default::default()
+            }
+        })
         .into()
     }
 
     fn view_track_list(&self) -> Element<'_, Message> {
         let list_ref = match self.active_tab {
-            ViewTab::Explore => &self.tracks,
             ViewTab::Queue => &self.queue,
+            ViewTab::Explore | ViewTab::Playlists => &self.tracks,
         };
 
         let mut list_col = column![].spacing(6);
@@ -558,104 +834,157 @@ impl YtmApp {
         } else if list_ref.is_empty() {
             list_col = list_col.push(
                 text(match self.active_tab {
-                    ViewTab::Explore => "No tracks found. Try searching above.",
                     ViewTab::Queue => "Queue is empty. Click +Q on any track to add it.",
+                    _ => "No tracks found. Try searching above.",
                 })
                 .size(14),
             );
         } else {
             for track in list_ref {
-                let is_current = self.now_playing.as_ref().map(|t| &t.id) == Some(&track.id);
-                let cover_widget: Element<'_, Message> = track
-                    .cover_url
-                    .as_ref()
-                    .and_then(|u| self.cover_cache.get(u))
-                    .map(|(h, _)| {
-                        image(h.clone())
-                            .width(46)
-                            .height(46)
-                            .content_fit(ContentFit::Cover)
-                            .into()
-                    })
-                    .unwrap_or_else(|| {
-                        container(text("♪").size(20))
-                            .width(46)
-                            .height(46)
-                            .center_x(46)
-                            .center_y(46)
-                            .into()
-                    });
-
-                let subtitle = if track.album.is_empty() {
-                    track.artists.clone()
-                } else {
-                    format!("{} • {}", track.artists, track.album)
-                };
-
-                let dur = if track.duration_secs > 0 {
-                    format_duration(track.duration_secs)
-                } else {
-                    "--:--".to_string()
-                };
-
-                let card = container(
-                    row![
-                        cover_widget,
-                        column![
-                            text(if is_current {
-                                format!("> {}", track.title)
-                            } else {
-                                track.title.clone()
-                            })
-                            .size(15),
-                            text(subtitle).size(12),
-                        ]
-                        .spacing(2)
-                        .width(Length::Fill),
-                        text(dur).size(12),
-                        button(text("Play"))
-                            .padding([6, 10])
-                            .on_press(Message::PlayTrack(track.clone())),
-                        button(text("+Q"))
-                            .padding([6, 9])
-                            .on_press(Message::AddToQueue(track.clone())),
-                        button(text("DL"))
-                            .padding([6, 9])
-                            .on_press(Message::DownloadTrack(track.clone())),
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-                )
-                .padding(8)
-                .style(move |theme: &Theme| {
-                    let pal = theme.extended_palette();
-                    container::Style {
-                        background: Some(
-                            if is_current {
-                                pal.primary.weak.color
-                            } else {
-                                color!(0x191c22)
-                            }
-                            .into(),
-                        ),
-                        border: iced::Border {
-                            radius: 8.0.into(),
-                            width: 1.0,
-                            color: if is_current {
-                                pal.primary.base.color
-                            } else {
-                                color!(0x252932)
-                            },
-                        },
-                        ..Default::default()
-                    }
-                });
-
-                list_col = list_col.push(card);
+                list_col = list_col.push(self.view_track_card(track));
             }
         }
 
         container(scrollable(list_col).height(Length::Fill))
+            .width(Length::FillPortion(7))
+            .height(Length::Fill)
+            .padding(10)
+            .style(|_| container::Style {
+                background: Some(color!(0x14171c).into()),
+                border: iced::Border {
+                    radius: 10.0.into(),
+                    width: 1.0,
+                    color: color!(0x232730),
+                },
+                ..Default::default()
+            })
+            .into()
+    }
+
+    fn view_playlists(&self) -> Element<'_, Message> {
+        let content: Element<'_, Message> = if let Some(pl) = &self.active_playlist {
+            let header = row![
+                button(text("Back"))
+                    .padding([6, 10])
+                    .on_press(Message::CloseActivePlaylist),
+                column![
+                    text(&pl.meta.name).size(16),
+                    text(format!("{} tracks • {}", pl.tracks.len(), pl.meta.id)).size(12),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                button(text("Play All"))
+                    .padding([6, 12])
+                    .on_press(Message::PlayAllPlaylist { shuffle: false }),
+                button(text("Shuffle"))
+                    .padding([6, 12])
+                    .on_press(Message::PlayAllPlaylist { shuffle: true }),
+                button(text("+Queue All"))
+                    .padding([6, 10])
+                    .on_press(Message::QueueAllPlaylist),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            let mut list_col = column![].spacing(6);
+            for track in &pl.tracks {
+                list_col = list_col.push(self.view_track_card(track));
+            }
+
+            column![header, scrollable(list_col).height(Length::Fill)]
+                .spacing(10)
+                .into()
+        } else {
+            let link_bar = row![
+                text_input(
+                    "Paste YouTube / YouTube Music playlist URL or ID (PL..., OLAK5uy_..., MPREb_...)...",
+                    &self.playlist_input,
+                )
+                .on_input(Message::PlaylistInputChanged)
+                .on_submit(Message::LinkPlaylistSubmitted)
+                .padding(9)
+                .width(Length::Fill),
+                button(text("Link Playlist"))
+                    .padding([9, 14])
+                    .on_press(Message::LinkPlaylistSubmitted),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            let mut list_col = column![].spacing(6);
+            if self.is_loading {
+                list_col = list_col.push(text("Fetching playlist tracks...").size(14));
+            }
+            if self.saved_playlists.is_empty() {
+                list_col = list_col.push(
+                    text("No linked playlists yet. Paste a public/unlisted YouTube Music playlist URL above.")
+                        .size(14),
+                );
+            } else {
+                for pl in &self.saved_playlists {
+                    let cover_widget: Element<'_, Message> = pl
+                        .cover_url
+                        .as_ref()
+                        .and_then(|u| self.cover_cache.get(u))
+                        .map(|(h, _)| {
+                            image(h.clone())
+                                .width(46)
+                                .height(46)
+                                .content_fit(ContentFit::Cover)
+                                .into()
+                        })
+                        .unwrap_or_else(|| {
+                            container(text("PL").size(14))
+                                .width(46)
+                                .height(46)
+                                .center_x(46)
+                                .center_y(46)
+                                .into()
+                        });
+
+                    let card = container(
+                        row![
+                            cover_widget,
+                            column![
+                                text(&pl.name).size(15),
+                                text(format!("{} tracks • {}", pl.track_count, pl.id)).size(12),
+                            ]
+                            .spacing(2)
+                            .width(Length::Fill),
+                            button(text("Open"))
+                                .padding([6, 10])
+                                .on_press(Message::OpenSavedPlaylist(pl.id.clone())),
+                            button(text("Play All"))
+                                .padding([6, 10])
+                                .on_press(Message::PlaySavedPlaylist(pl.id.clone())),
+                            button(text("Remove"))
+                                .padding([6, 10])
+                                .on_press(Message::RemoveSavedPlaylist(pl.id.clone())),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding(8)
+                    .style(|_| container::Style {
+                        background: Some(color!(0x191c22).into()),
+                        border: iced::Border {
+                            radius: 8.0.into(),
+                            width: 1.0,
+                            color: color!(0x252932),
+                        },
+                        ..Default::default()
+                    });
+
+                    list_col = list_col.push(card);
+                }
+            }
+
+            column![link_bar, scrollable(list_col).height(Length::Fill)]
+                .spacing(10)
+                .into()
+        };
+
+        container(content)
             .width(Length::FillPortion(7))
             .height(Length::Fill)
             .padding(10)
@@ -812,5 +1141,22 @@ impl YtmApp {
                 ..Default::default()
             })
             .into()
+    }
+}
+
+fn shuffle_tracks(tracks: &mut [TrackSummary]) {
+    let mut seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+    if seed == 0 {
+        seed = 0x9e37_79b9_7f4a_7c15;
+    }
+    for i in (1..tracks.len()).rev() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let j = (seed as usize) % (i + 1);
+        tracks.swap(i, j);
     }
 }

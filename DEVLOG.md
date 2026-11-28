@@ -82,3 +82,22 @@ Ghi chú từng bước xây dựng `ytm-iced` (Native Rust GUI YouTube Music cl
 ### Kiểm chứng
 - `cargo build`: pass sạch, 0 warning.
 - `cargo test -- --nocapture`: `3 passed; 0 failed` (phát thật `mpv` thành công cả bài thường và Art Track `G0G-AJ7jrPE`).
+
+---
+
+## Step 4 — Link, lưu & phát YouTube / YouTube Music Playlists (`2026-11-28`)
+
+### Đã làm
+- **`src/ytm.rs`:**
+  - Thêm `SavedPlaylist`, `LoadedPlaylist`, `TrackSummary::from_video_item` (hỗ trợ cả playlist YouTube thường `PL...` lẫn playlist/album YouTube Music `OLAK5uy_...` / `MPREb_...`).
+  - Thêm `parse_playlist_input()` & `looks_like_playlist_input()` tách ID từ URL YouTube / YouTube Music (`?list=...`, `/browse/MPREb_...`, `VLPL...`) hoặc ID thô.
+  - Thêm `YtmClient::load_playlist()`: gọi `music_album` / `music_playlist` (mở rộng tối đa 200 bài bằng `extend_limit`) và fallback sang `playlist()` chuẩn nếu cần.
+  - Lưu danh sách playlist đã link ra `~/.config/ytm-iced/playlists.json` (`load_saved_playlists` / `save_playlists`).
+- **`src/main.rs`:**
+  - Thêm tab **`Playlists (N)`** với thanh dán URL/ID (`Link Playlist`), danh sách playlist đã lưu (`Open`, `Play All`, `Remove`), và giao diện chi tiết playlist (`Back`, `Play All`, `Shuffle`, `+Queue All`).
+  - Nhận diện thông minh link playlist ngay từ thanh **`Search`** chính.
+  - Tách helper `view_track_card()` dùng chung cho *Explore*, *Playlists*, và *Queue*.
+
+### Kiểm chứng
+- `cargo build`: pass sạch, 0 warning.
+- `cargo test -- --nocapture`: kiểm tra `test_parse_playlist_input` và test tải playlist thật `test_load_music_playlist`.
