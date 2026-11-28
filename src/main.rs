@@ -214,7 +214,11 @@ impl YtmApp {
                 match result {
                     Ok(stream) => {
                         self.stream_source = Some(stream.source);
-                        if let Err(e) = self.player.play(&stream.url, stream.is_video) {
+                        if let Err(e) = self.player.play(
+                            &stream.url,
+                            stream.audio_url.as_deref(),
+                            stream.is_video,
+                        ) {
                             self.status_msg = e;
                         } else {
                             self.status_msg = format!(

@@ -58,3 +58,27 @@ Ghi chú từng bước xây dựng `ytm-iced` (Native Rust GUI YouTube Music cl
 ### Kiểm chứng
 - `cargo build`: pass sạch, 0 warning.
 - `cargo test -- --nocapture`: `2 passed; 0 failed` (bao gồm kiểm tra `url_is_playable` và chạy thử `mpv --no-video --ao=null --ytdl=no --length=2` phát stream thật thành công).
+
+---
+
+## Step 3 — Fix phát Art Track YouTube Music bằng HLS (`234`/`233`) & bắt log lỗi `mpv` (`2026-11-28`)
+
+### Nguyên nhân gốc rễ đã bắt được
+- Trên các bài **Art Track** của YouTube Music (ví dụ `G0G-AJ7jrPE` — *Honeymoon Un Deux Trois - Piano Version*):
+  - `player_client=android` chỉ trả về `itag=18` bị cắt cụt còn ~63 KiB → `mpv` báo `partial file` và thoát với `exit status: 2`.
+  - `TVHTML5` `140`/`251` áp đặt sleep 5s trước khi CDN cho phép tải trực tiếp nên `mpv` mở ngay lập tức bị `403`.
+  - `mpv --msg-level=all=error` in lỗi ra `stdout` nên `PlayerEngine` trước đó chỉ đọc `stderr` và không hiện chi tiết lỗi.
+
+### Đã sửa
+- Cập nhật `yt-dlp` user-space tại `~/.local/bin/yt-dlp` lên bản `2026.11.23`.
+- **`src/ytm.rs`:**
+  - Ưu tiên lấy luồng **HLS (`m3u8` format `234`/`233`)** qua `yt-dlp -4 --js-runtimes node` (cả audio-only lẫn video+audio HLS); luồng HLS phát được ngay lập tức với `mpv --ytdl=no`, không dính delay 5s và không lỗi `403`.
+  - Nâng cấp `url_is_playable()` để kiểm tra `#EXTM3U` cho link HLS và **từ chối các stream fallback < 150 KB** (loại bỏ `itag=18` 63 KiB bị cắt cụt).
+  - Thêm `test_art_track_playback` test trực tiếp `G0G-AJ7jrPE` với `mpv`.
+- **`src/player.rs` & `src/main.rs`:**
+  - Hỗ trợ `--audio-file` cho `mpv` khi phát Video mode ghép 2 luồng HLS.
+  - Bắt cả `stdout` lẫn `stderr` của `mpv` khi thoát lỗi để hiển thị nguyên nhân thật trên thanh trạng thái.
+
+### Kiểm chứng
+- `cargo build`: pass sạch, 0 warning.
+- `cargo test -- --nocapture`: `3 passed; 0 failed` (phát thật `mpv` thành công cả bài thường và Art Track `G0G-AJ7jrPE`).

@@ -73,7 +73,12 @@ impl PlayerEngine {
         }
     }
 
-    pub fn play(&mut self, url: &str, video_mode: bool) -> Result<(), String> {
+    pub fn play(
+        &mut self,
+        url: &str,
+        audio_url: Option<&str>,
+        video_mode: bool,
+    ) -> Result<(), String> {
         self.stop();
         self.current_url = Some(url.to_string());
         self.current_video_mode = video_mode;
@@ -88,6 +93,9 @@ impl PlayerEngine {
                     .arg("--msg-level=all=error")
                     .arg(format!("--volume={}", self.volume as u32))
                     .arg(format!("--input-ipc-server={}", self.ipc_path.display()));
+                if let Some(aurl) = audio_url {
+                    cmd.arg(format!("--audio-file={aurl}"));
+                }
                 if video_mode {
                     cmd.arg("--hwdec=auto-safe");
                 } else {
@@ -96,7 +104,7 @@ impl PlayerEngine {
                 cmd.arg("--")
                     .arg(url)
                     .stdin(Stdio::null())
-                    .stdout(Stdio::null())
+                    .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
 
                 let child = cmd
@@ -233,12 +241,19 @@ impl PlayerEngine {
                     if let Some(mut stderr) = child.stderr.take() {
                         let mut buf = String::new();
                         let _ = stderr.read_to_string(&mut buf);
-                        if let Some(last_line) = buf
-                            .lines()
-                            .rev()
-                            .find(|l| !l.trim().is_empty())
-                        {
+                        if let Some(last_line) = buf.lines().rev().find(|l| !l.trim().is_empty()) {
                             err_detail = last_line.trim().to_string();
+                        }
+                    }
+                    if err_detail.is_empty() {
+                        if let Some(mut stdout) = child.stdout.take() {
+                            let mut buf = String::new();
+                            let _ = stdout.read_to_string(&mut buf);
+                            if let Some(last_line) =
+                                buf.lines().rev().find(|l| !l.trim().is_empty())
+                            {
+                                err_detail = last_line.trim().to_string();
+                            }
                         }
                     }
 

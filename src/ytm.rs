@@ -60,6 +60,7 @@ pub struct TrackExtras {
 #[derive(Debug, Clone)]
 pub struct ResolvedStream {
     pub url: String,
+    pub audio_url: Option<String>,
     pub is_video: bool,
     pub source: &'static str,
 }
@@ -171,17 +172,48 @@ impl YtmClient {
     }
 
     pub async fn url_is_playable(&self, url: &str) -> bool {
-        let resp = self
+        if url.contains("m3u8") {
+            let Ok(resp) = self
+                .http
+                .get(url)
+                .timeout(Duration::from_secs(6))
+                .send()
+                .await
+            else {
+                return false;
+            };
+            if !resp.status().is_success() {
+                return false;
+            }
+            return resp
+                .text()
+                .await
+                .map(|t| t.trim_start().starts_with("#EXTM3U"))
+                .unwrap_or(false);
+        }
+
+        let Ok(resp) = self
             .http
             .get(url)
             .header("Range", "bytes=0-1048575")
             .timeout(Duration::from_secs(6))
             .send()
-            .await;
-        match resp {
-            Ok(r) => r.status().is_success(),
-            Err(_) => false,
+            .await
+        else {
+            return false;
+        };
+        if !resp.status().is_success() {
+            return false;
         }
+
+        // Reject truncated/corrupt Art Track streams (e.g. ~63 KiB broken itag=18).
+        let total_size = parse_total_size_from_headers(resp.headers());
+        if let Some(total) = total_size {
+            if total < 150_000 {
+                return false;
+            }
+        }
+        true
     }
 
     pub async fn resolve_stream(
@@ -189,45 +221,42 @@ impl YtmClient {
         video_id: String,
         prefer_video: bool,
     ) -> Result<ResolvedStream, String> {
-        let fmt = if prefer_video {
-            "best[height<=720]/best"
-        } else {
-            "bestaudio/best"
-        };
         let watch_url = format!("https://music.youtube.com/watch?v={video_id}");
         let cookies = find_cookies_file();
+        let has_node = has_binary("node");
 
         if has_binary("yt-dlp") {
-            let mut candidates: Vec<(&'static str, Vec<&str>)> = vec![(
-                "yt-dlp(android)",
-                vec![
-                    "-4",
-                    "--no-warnings",
-                    "--extractor-args",
-                    "youtube:player_client=android",
-                    "-f",
-                    fmt,
-                    "--no-playlist",
-                    "-g",
-                ],
-            )];
-            if has_binary("node") {
-                candidates.push((
-                    "yt-dlp(node)",
-                    vec![
-                        "-4",
-                        "--no-warnings",
-                        "--js-runtimes",
-                        "node",
-                        "-f",
-                        fmt,
-                        "--no-playlist",
-                        "-g",
-                    ],
-                ));
-            }
+            let hls_fmt = if prefer_video {
+                "bestvideo[height<=720][protocol*=m3u8]+234/bestvideo[height<=720][protocol*=m3u8]+233/best[height<=720]/best"
+            } else {
+                "234/233/bestaudio[protocol*=m3u8]/bestaudio/best"
+            };
+            let android_fmt = if prefer_video {
+                "best[height<=720]/best"
+            } else {
+                "bestaudio/best"
+            };
 
-            for (source, base_args) in candidates {
+            let mut hls_args = vec!["-4", "--no-warnings"];
+            if has_node {
+                hls_args.extend(["--js-runtimes", "node"]);
+            }
+            hls_args.extend(["-f", hls_fmt, "--no-playlist", "-g"]);
+
+            let android_args = vec![
+                "-4",
+                "--no-warnings",
+                "--extractor-args",
+                "youtube:player_client=android",
+                "-f",
+                android_fmt,
+                "--no-playlist",
+                "-g",
+            ];
+
+            let candidates = [("yt-dlp(hls)", hls_args), ("yt-dlp(android)", android_args)];
+
+            for (label, base_args) in candidates {
                 let mut cmd = Command::new("yt-dlp");
                 cmd.args(&base_args);
                 if let Some(c) = &cookies {
@@ -238,11 +267,31 @@ impl YtmClient {
                 if let Ok(out) = cmd.output().await {
                     if out.status.success() {
                         let s = String::from_utf8_lossy(&out.stdout);
-                        if let Some(first_url) = s.lines().find(|l| l.starts_with("http")) {
-                            let candidate_url = first_url.trim().to_string();
-                            if self.url_is_playable(&candidate_url).await {
+                        let urls: Vec<String> = s
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| l.starts_with("http"))
+                            .take(2)
+                            .map(ToString::to_string)
+                            .collect();
+
+                        if let Some(primary) = urls.first() {
+                            let primary_ok = self.url_is_playable(primary).await;
+                            let secondary = urls.get(1).cloned();
+                            let secondary_ok = match &secondary {
+                                Some(sec) => self.url_is_playable(sec).await,
+                                None => true,
+                            };
+
+                            if primary_ok && secondary_ok {
+                                let source = if label == "yt-dlp(hls)" && !primary.contains("m3u8") {
+                                    "yt-dlp"
+                                } else {
+                                    label
+                                };
                                 return Ok(ResolvedStream {
-                                    url: candidate_url,
+                                    url: primary.clone(),
+                                    audio_url: secondary,
                                     is_video: prefer_video,
                                     source,
                                 });
@@ -276,6 +325,7 @@ impl YtmClient {
                 if self.url_is_playable(&vs.url).await {
                     return Ok(ResolvedStream {
                         url: vs.url.clone(),
+                        audio_url: None,
                         is_video: true,
                         source: "rustypipe",
                     });
@@ -289,6 +339,7 @@ impl YtmClient {
             if self.url_is_playable(&audio.url).await {
                 return Ok(ResolvedStream {
                     url: audio.url.clone(),
+                    audio_url: None,
                     is_video: false,
                     source: "rustypipe",
                 });
@@ -299,6 +350,7 @@ impl YtmClient {
             if self.url_is_playable(&vs.url).await {
                 return Ok(ResolvedStream {
                     url: vs.url.clone(),
+                    audio_url: None,
                     is_video: prefer_video,
                     source: "rustypipe",
                 });
@@ -336,14 +388,17 @@ impl YtmClient {
             let out_tpl = out_dir.join(format!("{safe_name}.%(ext)s"));
             let url = format!("https://music.youtube.com/watch?v={}", track.id);
             let cookies = find_cookies_file();
+            let has_node = has_binary("node");
 
-            for use_android in [true, false] {
+            for use_node_default in [true, false] {
                 let mut cmd = Command::new("yt-dlp");
                 cmd.args(["-4", "--no-warnings"]);
-                if use_android {
+                if use_node_default {
+                    if has_node {
+                        cmd.args(["--js-runtimes", "node"]);
+                    }
+                } else {
                     cmd.args(["--extractor-args", "youtube:player_client=android"]);
-                } else if has_binary("node") {
-                    cmd.args(["--js-runtimes", "node"]);
                 }
                 if let Some(c) = &cookies {
                     cmd.arg("--cookies").arg(c);
@@ -366,7 +421,6 @@ impl YtmClient {
             }
         }
 
-        // Pure-Rust stream download + optional ffmpeg remux to .m4a
         let stream = self.resolve_stream(track.id.clone(), false).await?;
         let raw_path = out_dir.join(format!("{safe_name}.tmp"));
         let final_path = out_dir.join(format!("{safe_name}.m4a"));
@@ -414,6 +468,28 @@ impl YtmClient {
             .map_err(|e| format!("Rename error: {e}"))?;
         Ok(fallback_path)
     }
+}
+
+fn parse_total_size_from_headers(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    if let Some(cr) = headers
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some((_, total_str)) = cr.split_once('/') {
+            if let Ok(total) = total_str.trim().parse::<u64>() {
+                return Some(total);
+            }
+        }
+    }
+    if let Some(cl) = headers
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Ok(len) = cl.trim().parse::<u64>() {
+            return Some(len);
+        }
+    }
+    None
 }
 
 pub fn extract_accent_color(bytes: &[u8]) -> Option<Color> {
@@ -496,6 +572,38 @@ mod tests {
         assert_eq!(sanitize_filename("Artist / Song: Test?"), "Artist _ Song_ Test_");
     }
 
+    async fn verify_video_playback(client: &YtmClient, video_id: &str) {
+        let stream = client
+            .resolve_stream(video_id.to_string(), false)
+            .await
+            .expect("resolve_stream failed");
+        println!("Resolved stream for {video_id}: {}", stream.source);
+        assert!(
+            client.url_is_playable(&stream.url).await,
+            "Resolved URL is not playable for {video_id}"
+        );
+
+        if has_binary("mpv") {
+            let status = Command::new("mpv")
+                .args([
+                    "--no-video",
+                    "--ao=null",
+                    "--ytdl=no",
+                    "--length=2",
+                    "--msg-level=all=error",
+                    "--",
+                    &stream.url,
+                ])
+                .status()
+                .await
+                .expect("failed to spawn mpv");
+            assert!(
+                status.success(),
+                "mpv playback smoke test failed for {video_id}: {status}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_ytm_search_and_stream() {
         let client = YtmClient::new();
@@ -515,31 +623,13 @@ mod tests {
         let st = searched.unwrap();
         assert!(!st.is_empty(), "search returned 0 tracks");
 
-        let stream = client
-            .resolve_stream(st[0].id.clone(), false)
-            .await
-            .expect("resolve_stream failed");
-        println!("Resolved stream for {}: {}", st[0].id, stream.source);
-        assert!(
-            client.url_is_playable(&stream.url).await,
-            "Resolved URL is not playable"
-        );
+        verify_video_playback(&client, &st[0].id).await;
+    }
 
-        if has_binary("mpv") {
-            let status = Command::new("mpv")
-                .args([
-                    "--no-video",
-                    "--ao=null",
-                    "--ytdl=no",
-                    "--length=2",
-                    "--msg-level=all=error",
-                    "--",
-                    &stream.url,
-                ])
-                .status()
-                .await
-                .expect("failed to spawn mpv");
-            assert!(status.success(), "mpv playback smoke test failed: {status}");
-        }
+    #[tokio::test]
+    async fn test_art_track_playback() {
+        let client = YtmClient::new();
+        // "Honeymoon Un Deux Trois - Piano Version" (YouTube Music Art Track)
+        verify_video_playback(&client, "G0G-AJ7jrPE").await;
     }
 }
