@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use iced::Color;
 use rustypipe::client::{ClientType, RustyPipe};
@@ -31,7 +32,6 @@ impl TrackSummary {
             .as_ref()
             .map(|a| a.name.clone())
             .unwrap_or_default();
-        // Pick medium-sized thumbnail if available for fast loading + crisp display.
         let cover_url = item
             .cover
             .iter()
@@ -72,7 +72,13 @@ pub struct YtmClient {
 
 impl YtmClient {
     pub fn new() -> Self {
+        let cache_dir = dirs::cache_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("ytm-iced");
+        let _ = std::fs::create_dir_all(&cache_dir);
+
         let rp = RustyPipe::builder()
+            .storage_dir(cache_dir)
             .no_botguard()
             .build()
             .unwrap_or_else(|_| RustyPipe::new());
@@ -164,33 +170,84 @@ impl YtmClient {
         })
     }
 
+    pub async fn url_is_playable(&self, url: &str) -> bool {
+        let resp = self
+            .http
+            .get(url)
+            .header("Range", "bytes=0-1048575")
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await;
+        match resp {
+            Ok(r) => r.status().is_success(),
+            Err(_) => false,
+        }
+    }
+
     pub async fn resolve_stream(
         &self,
         video_id: String,
         prefer_video: bool,
     ) -> Result<ResolvedStream, String> {
-        // Prefer yt-dlp if user has it installed (handles n-sig / PO tokens best).
+        let fmt = if prefer_video {
+            "best[height<=720]/best"
+        } else {
+            "bestaudio/best"
+        };
+        let watch_url = format!("https://music.youtube.com/watch?v={video_id}");
+        let cookies = find_cookies_file();
+
         if has_binary("yt-dlp") {
-            let fmt = if prefer_video {
-                "best[height<=720]/best"
-            } else {
-                "bestaudio/best"
-            };
-            let url = format!("https://music.youtube.com/watch?v={video_id}");
-            let mut cmd = Command::new("yt-dlp");
-            cmd.args(["-f", fmt, "--no-playlist", "-g", &url]);
-            if let Some(cookies) = find_cookies_file() {
-                cmd.args(["--cookies", &cookies.to_string_lossy()]);
+            let mut candidates: Vec<(&'static str, Vec<&str>)> = vec![(
+                "yt-dlp(android)",
+                vec![
+                    "-4",
+                    "--no-warnings",
+                    "--extractor-args",
+                    "youtube:player_client=android",
+                    "-f",
+                    fmt,
+                    "--no-playlist",
+                    "-g",
+                ],
+            )];
+            if has_binary("node") {
+                candidates.push((
+                    "yt-dlp(node)",
+                    vec![
+                        "-4",
+                        "--no-warnings",
+                        "--js-runtimes",
+                        "node",
+                        "-f",
+                        fmt,
+                        "--no-playlist",
+                        "-g",
+                    ],
+                ));
             }
-            if let Ok(out) = cmd.output().await {
-                if out.status.success() {
-                    let s = String::from_utf8_lossy(&out.stdout);
-                    if let Some(first_url) = s.lines().find(|l| l.starts_with("http")) {
-                        return Ok(ResolvedStream {
-                            url: first_url.trim().to_string(),
-                            is_video: prefer_video,
-                            source: "yt-dlp",
-                        });
+
+            for (source, base_args) in candidates {
+                let mut cmd = Command::new("yt-dlp");
+                cmd.args(&base_args);
+                if let Some(c) = &cookies {
+                    cmd.arg("--cookies").arg(c);
+                }
+                cmd.arg(&watch_url);
+
+                if let Ok(out) = cmd.output().await {
+                    if out.status.success() {
+                        let s = String::from_utf8_lossy(&out.stdout);
+                        if let Some(first_url) = s.lines().find(|l| l.starts_with("http")) {
+                            let candidate_url = first_url.trim().to_string();
+                            if self.url_is_playable(&candidate_url).await {
+                                return Ok(ResolvedStream {
+                                    url: candidate_url,
+                                    is_video: prefer_video,
+                                    source,
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -202,48 +259,53 @@ impl YtmClient {
             .query()
             .player_from_clients(
                 &video_id,
-                &[ClientType::Ios, ClientType::Android, ClientType::DesktopMusic],
+                &[ClientType::Android, ClientType::Ios, ClientType::DesktopMusic],
             )
             .await
             .map_err(|e| format!("Stream resolve error: {e}"))?;
 
         if prefer_video {
-            if let Some(vs) = player
-                .video_streams
-                .iter()
-                .filter(|v| v.height <= 720)
-                .max_by_key(|v| v.height)
-                .or_else(|| player.video_streams.first())
-            {
+            let mut video_candidates: Vec<_> = player.video_streams.iter().collect();
+            video_candidates.sort_by_key(|v| {
+                let cap = if v.height <= 720 { v.height } else { 0 };
+                (cap, v.bitrate)
+            });
+            video_candidates.reverse();
+
+            for vs in video_candidates {
+                if self.url_is_playable(&vs.url).await {
+                    return Ok(ResolvedStream {
+                        url: vs.url.clone(),
+                        is_video: true,
+                        source: "rustypipe",
+                    });
+                }
+            }
+        }
+
+        let mut audio_candidates: Vec<_> = player.audio_streams.iter().collect();
+        audio_candidates.sort_by_key(|a| std::cmp::Reverse(a.bitrate));
+        for audio in audio_candidates {
+            if self.url_is_playable(&audio.url).await {
                 return Ok(ResolvedStream {
-                    url: vs.url.clone(),
-                    is_video: true,
+                    url: audio.url.clone(),
+                    is_video: false,
                     source: "rustypipe",
                 });
             }
         }
 
-        if let Some(audio) = player
-            .audio_streams
-            .iter()
-            .max_by_key(|a| a.bitrate)
-        {
-            return Ok(ResolvedStream {
-                url: audio.url.clone(),
-                is_video: false,
-                source: "rustypipe",
-            });
+        for vs in &player.video_streams {
+            if self.url_is_playable(&vs.url).await {
+                return Ok(ResolvedStream {
+                    url: vs.url.clone(),
+                    is_video: prefer_video,
+                    source: "rustypipe",
+                });
+            }
         }
 
-        if let Some(vs) = player.video_streams.first() {
-            return Ok(ResolvedStream {
-                url: vs.url.clone(),
-                is_video: prefer_video,
-                source: "rustypipe",
-            });
-        }
-
-        Err("No playable stream found for this track".to_string())
+        Err("No playable stream passed HTTP check (try updating yt-dlp)".to_string())
     }
 
     pub async fn fetch_image_bytes(&self, url: String) -> Result<Vec<u8>, String> {
@@ -266,15 +328,27 @@ impl YtmClient {
             .join("YTM");
         tokio::fs::create_dir_all(&out_dir)
             .await
-            .map_err(|e| format!("Cannot create {:?}: {e}", out_dir))?;
+            .map_err(|e| format!("Cannot create {}: {e}", out_dir.display()))?;
 
         let safe_name = sanitize_filename(&format!("{} - {}", track.artists, track.title));
 
         if has_binary("yt-dlp") {
             let out_tpl = out_dir.join(format!("{safe_name}.%(ext)s"));
             let url = format!("https://music.youtube.com/watch?v={}", track.id);
-            let out = Command::new("yt-dlp")
-                .args([
+            let cookies = find_cookies_file();
+
+            for use_android in [true, false] {
+                let mut cmd = Command::new("yt-dlp");
+                cmd.args(["-4", "--no-warnings"]);
+                if use_android {
+                    cmd.args(["--extractor-args", "youtube:player_client=android"]);
+                } else if has_binary("node") {
+                    cmd.args(["--js-runtimes", "node"]);
+                }
+                if let Some(c) = &cookies {
+                    cmd.arg("--cookies").arg(c);
+                }
+                cmd.args([
                     "-x",
                     "--audio-format",
                     "m4a",
@@ -283,12 +357,12 @@ impl YtmClient {
                     "-o",
                     &out_tpl.to_string_lossy(),
                     &url,
-                ])
-                .output()
-                .await
-                .map_err(|e| format!("yt-dlp failed: {e}"))?;
-            if out.status.success() {
-                return Ok(out_dir.join(format!("{safe_name}.m4a")));
+                ]);
+                if let Ok(out) = cmd.output().await {
+                    if out.status.success() {
+                        return Ok(out_dir.join(format!("{safe_name}.m4a")));
+                    }
+                }
             }
         }
 
@@ -356,7 +430,6 @@ pub fn extract_accent_color(bytes: &[u8]) -> Option<Color> {
         let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
         let sat = if max > 0.001 { (max - min) / max } else { 0.0 };
 
-        // Favor vibrant colors with comfortable brightness for dark theme contrast.
         if luma < 0.18 || luma > 0.85 {
             continue;
         }
@@ -367,7 +440,6 @@ pub fn extract_accent_color(bytes: &[u8]) -> Option<Color> {
     }
 
     best.map(|(r, g, b, _)| {
-        // Lift dark saturated colors slightly so text/buttons pop cleanly.
         let boost = 1.15;
         Color::from_rgb(
             (r * boost).clamp(0.25, 0.95),
@@ -431,15 +503,43 @@ mod tests {
         assert!(home.is_ok(), "load_home failed: {:?}", home.err());
         let tracks = home.unwrap();
         assert!(!tracks.is_empty(), "load_home returned 0 tracks");
-        println!("Home loaded {} tracks; first: {} - {}", tracks.len(), tracks[0].title, tracks[0].artists);
+        println!(
+            "Home loaded {} tracks; first: {} - {}",
+            tracks.len(),
+            tracks[0].title,
+            tracks[0].artists
+        );
 
         let searched = client.search_tracks("lofi hip hop".to_string()).await;
         assert!(searched.is_ok(), "search failed: {:?}", searched.err());
         let st = searched.unwrap();
         assert!(!st.is_empty(), "search returned 0 tracks");
 
-        let stream = client.resolve_stream(st[0].id.clone(), false).await;
-        println!("Resolved stream for {}: {:?}", st[0].id, stream.as_ref().map(|s| s.source));
-        assert!(stream.is_ok(), "resolve_stream failed: {:?}", stream.err());
+        let stream = client
+            .resolve_stream(st[0].id.clone(), false)
+            .await
+            .expect("resolve_stream failed");
+        println!("Resolved stream for {}: {}", st[0].id, stream.source);
+        assert!(
+            client.url_is_playable(&stream.url).await,
+            "Resolved URL is not playable"
+        );
+
+        if has_binary("mpv") {
+            let status = Command::new("mpv")
+                .args([
+                    "--no-video",
+                    "--ao=null",
+                    "--ytdl=no",
+                    "--length=2",
+                    "--msg-level=all=error",
+                    "--",
+                    &stream.url,
+                ])
+                .status()
+                .await
+                .expect("failed to spawn mpv");
+            assert!(status.success(), "mpv playback smoke test failed: {status}");
+        }
     }
 }

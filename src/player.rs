@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -33,6 +33,13 @@ impl BackendKind {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TickEvent {
+    Playing,
+    Finished,
+    Failed(String),
+}
+
 pub struct PlayerEngine {
     pub backend: BackendKind,
     child: Option<Child>,
@@ -49,7 +56,8 @@ pub struct PlayerEngine {
 
 impl PlayerEngine {
     pub fn new() -> Self {
-        let ipc_path = std::env::temp_dir().join(format!("ytm-iced-mpv-{}.sock", std::process::id()));
+        let ipc_path =
+            std::env::temp_dir().join(format!("ytm-iced-mpv-{}.sock", std::process::id()));
         Self {
             backend: BackendKind::detect(),
             child: None,
@@ -76,20 +84,24 @@ impl PlayerEngine {
             BackendKind::Mpv => {
                 let _ = std::fs::remove_file(&self.ipc_path);
                 let mut cmd = Command::new("mpv");
-                cmd.arg("--really-quiet")
+                cmd.arg("--ytdl=no")
+                    .arg("--msg-level=all=error")
                     .arg(format!("--volume={}", self.volume as u32))
                     .arg(format!("--input-ipc-server={}", self.ipc_path.display()));
                 if video_mode {
                     cmd.arg("--hwdec=auto-safe");
                 } else {
-                    cmd.arg("--no-video");
+                    cmd.arg("--force-window=no").arg("--no-video");
                 }
-                cmd.arg(url)
+                cmd.arg("--")
+                    .arg(url)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null());
+                    .stderr(Stdio::piped());
 
-                let child = cmd.spawn().map_err(|e| format!("Failed to spawn mpv: {e}"))?;
+                let child = cmd
+                    .spawn()
+                    .map_err(|e| format!("Failed to spawn mpv: {e}"))?;
                 self.child = Some(child);
                 self.is_playing = true;
                 self.is_paused = false;
@@ -101,7 +113,7 @@ impl PlayerEngine {
                 cmd.args([
                     "-autoexit",
                     "-loglevel",
-                    "quiet",
+                    "error",
                     "-volume",
                     &format!("{}", self.volume as u32),
                 ]);
@@ -111,7 +123,7 @@ impl PlayerEngine {
                 cmd.arg(url)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null());
+                    .stderr(Stdio::piped());
 
                 let child = cmd
                     .spawn()
@@ -148,7 +160,6 @@ impl PlayerEngine {
                 }
             }
             BackendKind::Ffplay => {
-                // Send SIGSTOP / SIGCONT to ffplay for real pause/resume on Linux.
                 if let Some(child) = &self.child {
                     let sig = if self.is_paused { "-CONT" } else { "-STOP" };
                     let _ = Command::new("kill")
@@ -210,14 +221,27 @@ impl PlayerEngine {
         self.started_at = None;
     }
 
-    /// Returns true if the current track naturally finished playback.
-    pub fn tick(&mut self) -> bool {
+    pub fn tick(&mut self) -> TickEvent {
         if !self.is_playing {
-            return false;
+            return TickEvent::Playing;
         }
         if let Some(child) = &mut self.child {
             match child.try_wait() {
-                Ok(Some(_status)) => {
+                Ok(Some(status)) => {
+                    let played_secs = self.elapsed_secs;
+                    let mut err_detail = String::new();
+                    if let Some(mut stderr) = child.stderr.take() {
+                        let mut buf = String::new();
+                        let _ = stderr.read_to_string(&mut buf);
+                        if let Some(last_line) = buf
+                            .lines()
+                            .rev()
+                            .find(|l| !l.trim().is_empty())
+                        {
+                            err_detail = last_line.trim().to_string();
+                        }
+                    }
+
                     self.child = None;
                     let _ = std::fs::remove_file(&self.ipc_path);
                     self.is_playing = false;
@@ -225,17 +249,28 @@ impl PlayerEngine {
                     self.elapsed_secs = 0.0;
                     self.accumulated_secs = 0.0;
                     self.started_at = None;
-                    return true;
+
+                    if status.success() && played_secs >= 2.0 {
+                        return TickEvent::Finished;
+                    }
+                    let msg = if err_detail.is_empty() {
+                        format!("Player exited prematurely ({status})")
+                    } else {
+                        err_detail
+                    };
+                    return TickEvent::Failed(msg);
                 }
                 Ok(None) => {}
-                Err(_) => {}
+                Err(e) => {
+                    return TickEvent::Failed(format!("Player wait error: {e}"));
+                }
             }
         }
 
         if self.backend == BackendKind::Mpv {
             if let Some(pos) = self.mpv_get_time_pos() {
                 self.elapsed_secs = pos;
-                return false;
+                return TickEvent::Playing;
             }
         }
 
@@ -244,7 +279,7 @@ impl PlayerEngine {
                 self.elapsed_secs = self.accumulated_secs + st.elapsed().as_secs_f32();
             }
         }
-        false
+        TickEvent::Playing
     }
 
     fn mpv_cmd(&self, json_line: &str) -> Result<String, ()> {

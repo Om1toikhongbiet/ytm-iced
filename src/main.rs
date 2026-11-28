@@ -11,14 +11,14 @@ use iced::widget::{
 };
 use iced::{Alignment, Color, ContentFit, Element, Length, Subscription, Task, Theme, color};
 
-use player::{BackendKind, PlayerEngine};
+use player::{BackendKind, PlayerEngine, TickEvent};
 use ytm::{
     ResolvedStream, TrackExtras, TrackSummary, YtmClient, extract_accent_color, format_duration,
 };
 
 pub fn main() -> iced::Result {
     iced::application(YtmApp::boot, YtmApp::update, YtmApp::view)
-        .title("YTM Iced — Native Rust")
+        .title("YTM Iced")
         .theme(YtmApp::theme)
         .subscription(YtmApp::subscription)
         .window_size((1080.0, 700.0))
@@ -41,6 +41,7 @@ enum Message {
     SelectTab(ViewTab),
     PlayTrack(TrackSummary),
     StreamResolved {
+        request_id: u64,
         track: TrackSummary,
         result: Result<ResolvedStream, String>,
     },
@@ -58,6 +59,7 @@ enum Message {
     VolumeChanged(f32),
     SeekChanged(f32),
     ToggleVideoMode,
+    ToggleAutoplay,
     ToggleAlbumTheme,
     DownloadTrack(TrackSummary),
     DownloadFinished {
@@ -78,11 +80,13 @@ struct YtmApp {
     now_playing: Option<TrackSummary>,
     lyrics: Option<String>,
     related: Vec<TrackSummary>,
-    cover_cache: HashMap<String, image::Handle>,
+    cover_cache: HashMap<String, (image::Handle, Option<Color>)>,
     loading_covers: HashSet<String>,
     accent_color: Color,
     album_color_theme: bool,
     video_mode: bool,
+    autoplay_related: bool,
+    play_request_id: u64,
     is_loading: bool,
     status_msg: String,
     stream_source: Option<&'static str>,
@@ -95,9 +99,9 @@ impl YtmApp {
         let backend_note = match player.backend {
             BackendKind::Mpv => "Ready (engine: mpv)".to_string(),
             BackendKind::Ffplay => {
-                "Ready (engine: ffplay — cài mpv để tua mượt hơn)".to_string()
+                "Ready (engine: ffplay — install mpv for seeking)".to_string()
             }
-            BackendKind::None => "Warning: cần mpv hoặc ffmpeg để phát nhạc".to_string(),
+            BackendKind::None => "Warning: install mpv or ffmpeg to play audio".to_string(),
         };
 
         let app = Self {
@@ -116,6 +120,8 @@ impl YtmApp {
             accent_color: color!(0xff4d6d),
             album_color_theme: true,
             video_mode: false,
+            autoplay_related: false,
+            play_request_id: 0,
             is_loading: true,
             status_msg: backend_note,
             stream_source: None,
@@ -161,7 +167,7 @@ impl YtmApp {
             Message::SearchSubmitted => {
                 self.is_loading = true;
                 self.active_tab = ViewTab::Explore;
-                self.status_msg = format!("Đang tìm \"{}\"...", self.search_input);
+                self.status_msg = format!("Searching \"{}\"...", self.search_input);
                 let client = self.client.clone();
                 let q = self.search_input.clone();
                 Task::perform(
@@ -172,7 +178,7 @@ impl YtmApp {
             Message::LoadHome => {
                 self.is_loading = true;
                 self.active_tab = ViewTab::Explore;
-                self.status_msg = "Đang tải danh sách mới...".to_string();
+                self.status_msg = "Loading Explore...".to_string();
                 let client = self.client.clone();
                 Task::perform(async move { client.load_home().await }, Message::HomeLoaded)
             }
@@ -180,7 +186,7 @@ impl YtmApp {
                 self.is_loading = false;
                 match res {
                     Ok(list) => {
-                        self.status_msg = format!("Tìm thấy {} bài", list.len());
+                        self.status_msg = format!("Loaded {} tracks", list.len());
                         let tasks = self.queue_cover_fetches(&list, false);
                         self.tracks = list;
                         Task::batch(tasks)
@@ -196,7 +202,14 @@ impl YtmApp {
                 Task::none()
             }
             Message::PlayTrack(track) => self.start_playing(track, true),
-            Message::StreamResolved { track, result } => {
+            Message::StreamResolved {
+                request_id,
+                track,
+                result,
+            } => {
+                if request_id != self.play_request_id {
+                    return Task::none();
+                }
                 self.is_loading = false;
                 match result {
                     Ok(stream) => {
@@ -205,13 +218,13 @@ impl YtmApp {
                             self.status_msg = e;
                         } else {
                             self.status_msg = format!(
-                                "Đang phát: {} — {} ({})",
+                                "Playing: {} — {} ({})",
                                 track.title, track.artists, stream.source
                             );
                         }
                     }
                     Err(e) => {
-                        self.status_msg = format!("Lỗi lấy stream: {e}");
+                        self.status_msg = format!("Stream error: {e}");
                     }
                 }
                 Task::none()
@@ -234,33 +247,23 @@ impl YtmApp {
             } => {
                 self.loading_covers.remove(&url);
                 if let Ok(bytes) = result {
+                    let accent = extract_accent_color(&bytes);
                     if is_now_playing {
-                        if let Some(c) = extract_accent_color(&bytes) {
+                        if let Some(c) = accent {
                             self.accent_color = c;
                         }
                     }
                     let handle = image::Handle::from_bytes(bytes);
-                    self.cover_cache.insert(url, handle);
+                    self.cover_cache.insert(url, (handle, accent));
                 }
                 Task::none()
             }
             Message::AddToQueue(track) => {
-                self.status_msg = format!("Đã thêm vào Queue: {}", track.title);
+                self.status_msg = format!("Added to queue: {}", track.title);
                 self.queue.push(track);
                 Task::none()
             }
-            Message::PlayNext => {
-                if let Some(next) = self.queue.first().cloned() {
-                    self.queue.remove(0);
-                    return self.start_playing(next, true);
-                }
-                if let Some(rel) = self.related.first().cloned() {
-                    self.related.remove(0);
-                    return self.start_playing(rel, true);
-                }
-                self.status_msg = "Hết hàng chờ (Queue trống)".to_string();
-                Task::none()
-            }
+            Message::PlayNext => self.advance_track(true),
             Message::PlayPrev => {
                 if let Some(prev) = self.history.pop() {
                     return self.start_playing(prev, false);
@@ -268,12 +271,18 @@ impl YtmApp {
                 Task::none()
             }
             Message::TogglePause => {
-                self.player.toggle_pause();
+                if !self.player.is_playing {
+                    if let Some(cur) = self.now_playing.clone() {
+                        return self.start_playing(cur, false);
+                    }
+                } else {
+                    self.player.toggle_pause();
+                }
                 Task::none()
             }
             Message::StopPlayback => {
                 self.player.stop();
-                self.status_msg = "Đã dừng phát".to_string();
+                self.status_msg = "Playback stopped".to_string();
                 Task::none()
             }
             Message::VolumeChanged(v) => {
@@ -291,12 +300,21 @@ impl YtmApp {
                 }
                 Task::none()
             }
+            Message::ToggleAutoplay => {
+                self.autoplay_related = !self.autoplay_related;
+                self.status_msg = if self.autoplay_related {
+                    "Autoplay related tracks: ON".to_string()
+                } else {
+                    "Autoplay related tracks: OFF".to_string()
+                };
+                Task::none()
+            }
             Message::ToggleAlbumTheme => {
                 self.album_color_theme = !self.album_color_theme;
                 Task::none()
             }
             Message::DownloadTrack(track) => {
-                self.status_msg = format!("Đang tải {}...", track.title);
+                self.status_msg = format!("Downloading {}...", track.title);
                 let client = self.client.clone();
                 let title = track.title.clone();
                 Task::perform(
@@ -307,24 +325,48 @@ impl YtmApp {
             Message::DownloadFinished { title, result } => {
                 match result {
                     Ok(path) => {
-                        self.status_msg = format!("Đã tải xong \"{title}\" → {}", path.display());
+                        self.status_msg = format!("Downloaded \"{title}\" -> {}", path.display());
                     }
                     Err(e) => {
-                        self.status_msg = format!("Tải lỗi \"{title}\": {e}");
+                        self.status_msg = format!("Download failed \"{title}\": {e}");
                     }
                 }
                 Task::none()
             }
-            Message::Tick => {
-                if self.player.tick() {
-                    return self.update(Message::PlayNext);
+            Message::Tick => match self.player.tick() {
+                TickEvent::Playing => Task::none(),
+                TickEvent::Finished => self.advance_track(self.autoplay_related),
+                TickEvent::Failed(err) => {
+                    self.status_msg = format!("Playback error: {err}");
+                    Task::none()
                 }
-                Task::none()
-            }
+            },
         }
     }
 
+    fn advance_track(&mut self, allow_related: bool) -> Task<Message> {
+        if !self.queue.is_empty() {
+            let next = self.queue.remove(0);
+            return self.start_playing(next, true);
+        }
+        if allow_related {
+            let cur_id = self.now_playing.as_ref().map(|t| t.id.clone());
+            while !self.related.is_empty() {
+                let candidate = self.related.remove(0);
+                if Some(&candidate.id) != cur_id.as_ref() {
+                    return self.start_playing(candidate, true);
+                }
+            }
+        }
+        self.status_msg = "Queue is empty.".to_string();
+        Task::none()
+    }
+
     fn start_playing(&mut self, track: TrackSummary, push_history: bool) -> Task<Message> {
+        self.player.stop();
+        self.play_request_id = self.play_request_id.wrapping_add(1);
+        let request_id = self.play_request_id;
+
         if push_history {
             if let Some(prev) = self.now_playing.clone() {
                 if prev.id != track.id {
@@ -336,11 +378,13 @@ impl YtmApp {
         self.is_loading = true;
         self.lyrics = None;
         self.now_playing = Some(track.clone());
-        self.status_msg = format!("Đang lấy luồng phát: {}...", track.title);
+        self.status_msg = format!("Resolving stream: {}...", track.title);
 
         let mut tasks = Vec::new();
         if let Some(url) = track.cover_url.clone() {
-            if !self.cover_cache.contains_key(&url) {
+            if let Some((_, Some(accent))) = self.cover_cache.get(&url) {
+                self.accent_color = *accent;
+            } else if !self.cover_cache.contains_key(&url) {
                 let client = self.client.clone();
                 let u = url.clone();
                 self.loading_covers.insert(u.clone());
@@ -365,7 +409,11 @@ impl YtmApp {
                     .await;
                 (track_for_stream, result)
             },
-            |(track, result)| Message::StreamResolved { track, result },
+            move |(track, result)| Message::StreamResolved {
+                request_id,
+                track,
+                result,
+            },
         ));
 
         let client_extras = self.client.clone();
@@ -407,12 +455,9 @@ impl YtmApp {
 
     fn view(&self) -> Element<'_, Message> {
         let top_bar = self.view_top_bar();
-        let main_area = row![
-            self.view_track_list(),
-            self.view_side_panel(),
-        ]
-        .spacing(12)
-        .height(Length::Fill);
+        let main_area = row![self.view_track_list(), self.view_side_panel()]
+            .spacing(12)
+            .height(Length::Fill);
 
         let player_bar = self.view_player_bar();
 
@@ -427,20 +472,20 @@ impl YtmApp {
     }
 
     fn view_top_bar(&self) -> Element<'_, Message> {
-        let search_box = text_input("Tìm bài hát, ca sĩ trên YouTube Music...", &self.search_input)
+        let search_box = text_input("Search songs, artists on YouTube Music...", &self.search_input)
             .on_input(Message::SearchChanged)
             .on_submit(Message::SearchSubmitted)
             .padding(9)
             .width(Length::FillPortion(3));
 
-        let search_btn = button(text("Tìm"))
-            .padding([8, 14])
+        let search_btn = button(text("Search"))
+            .padding([8, 12])
             .on_press(Message::SearchSubmitted);
 
         let home_btn = button(text(if self.active_tab == ViewTab::Explore {
-            "• Khám phá"
+            "• Explore"
         } else {
-            "Khám phá"
+            "Explore"
         }))
         .padding([8, 12])
         .on_press(Message::LoadHome);
@@ -462,15 +507,23 @@ impl YtmApp {
         } else {
             "Audio Only"
         }))
-        .padding([8, 12])
+        .padding([8, 10])
         .on_press(Message::ToggleVideoMode);
 
-        let theme_btn = button(text(if self.album_color_theme {
-            "Color Theme: ON"
+        let autoplay_btn = button(text(if self.autoplay_related {
+            "Autoplay: ON"
         } else {
-            "Color Theme: OFF"
+            "Autoplay: OFF"
         }))
-        .padding([8, 12])
+        .padding([8, 10])
+        .on_press(Message::ToggleAutoplay);
+
+        let theme_btn = button(text(if self.album_color_theme {
+            "Theme: Dynamic"
+        } else {
+            "Theme: Static"
+        }))
+        .padding([8, 10])
         .on_press(Message::ToggleAlbumTheme);
 
         row![
@@ -480,6 +533,7 @@ impl YtmApp {
             home_btn,
             queue_btn,
             video_btn,
+            autoplay_btn,
             theme_btn,
         ]
         .spacing(8)
@@ -496,12 +550,12 @@ impl YtmApp {
         let mut list_col = column![].spacing(6);
 
         if self.is_loading && list_ref.is_empty() {
-            list_col = list_col.push(text("Đang tải dữ liệu YouTube Music...").size(15));
+            list_col = list_col.push(text("Loading YouTube Music...").size(15));
         } else if list_ref.is_empty() {
             list_col = list_col.push(
                 text(match self.active_tab {
-                    ViewTab::Explore => "Chưa có bài hát nào. Hãy thử tìm kiếm ở trên!",
-                    ViewTab::Queue => "Queue đang trống. Bấm +Q ở bài hát bất kỳ để thêm.",
+                    ViewTab::Explore => "No tracks found. Try searching above.",
+                    ViewTab::Queue => "Queue is empty. Click +Q on any track to add it.",
                 })
                 .size(14),
             );
@@ -512,7 +566,7 @@ impl YtmApp {
                     .cover_url
                     .as_ref()
                     .and_then(|u| self.cover_cache.get(u))
-                    .map(|h| {
+                    .map(|(h, _)| {
                         image(h.clone())
                             .width(46)
                             .height(46)
@@ -545,7 +599,7 @@ impl YtmApp {
                         cover_widget,
                         column![
                             text(if is_current {
-                                format!("▶ {}", track.title)
+                                format!("> {}", track.title)
                             } else {
                                 track.title.clone()
                             })
@@ -555,7 +609,7 @@ impl YtmApp {
                         .spacing(2)
                         .width(Length::Fill),
                         text(dur).size(12),
-                        button(text("Phát"))
+                        button(text("Play"))
                             .padding([6, 10])
                             .on_press(Message::PlayTrack(track.clone())),
                         button(text("+Q"))
@@ -614,14 +668,14 @@ impl YtmApp {
     }
 
     fn view_side_panel(&self) -> Element<'_, Message> {
-        let mut panel = column![].spacing(10);
+        let mut panel = column![text("Now Playing").size(14)].spacing(10);
 
         if let Some(cur) = &self.now_playing {
             let big_cover: Element<'_, Message> = cur
                 .cover_url
                 .as_ref()
                 .and_then(|u| self.cover_cache.get(u))
-                .map(|h| {
+                .map(|(h, _)| {
                     image(h.clone())
                         .width(170)
                         .height(170)
@@ -629,7 +683,7 @@ impl YtmApp {
                         .into()
                 })
                 .unwrap_or_else(|| {
-                    container(text("♫").size(48))
+                    container(text("♪").size(48))
                         .width(170)
                         .height(170)
                         .center_x(170)
@@ -642,18 +696,18 @@ impl YtmApp {
                 .push(text(&cur.title).size(16))
                 .push(text(&cur.artists).size(13));
         } else {
-            panel = panel.push(text("Chưa phát bài nào").size(15));
+            panel = panel.push(text("Nothing playing").size(15));
         }
 
-        panel = panel.push(text("Lời bài hát (Lyrics)").size(14));
+        panel = panel.push(text("Lyrics").size(14));
         let lyrics_text = self
             .lyrics
             .as_deref()
-            .unwrap_or("Chọn một bài hát để xem lyrics (nếu có).");
+            .unwrap_or("Select a track to load lyrics (if available).");
         panel = panel.push(scrollable(text(lyrics_text).size(13)).height(Length::FillPortion(2)));
 
         if !self.related.is_empty() {
-            panel = panel.push(text("Gợi ý tiếp theo").size(14));
+            panel = panel.push(text("Related / Up Next").size(14));
             let mut rel_col = column![].spacing(4);
             for r in self.related.iter().take(6) {
                 rel_col = rel_col.push(
@@ -731,7 +785,7 @@ impl YtmApp {
             text(&self.status_msg).size(12),
             space::horizontal(),
             text(format!(
-                "Backend: {}{}",
+                "Engine: {}{}",
                 self.player.backend.label(),
                 self.stream_source
                     .map(|s| format!(" | Stream: {s}"))

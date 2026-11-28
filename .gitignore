@@ -1,3 +1,4 @@
 /target
 *.log
 *.sock
+rustypipe_cache.json
